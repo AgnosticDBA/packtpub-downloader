@@ -1,226 +1,100 @@
 # -*- coding: utf-8 -*-
-#!/usr/bin/python
 
-from __future__ import print_function
 import os
 import sys
-import glob
-import math
-import getopt
-import requests
-from tqdm import tqdm, trange
-from config import BASE_URL, PRODUCTS_ENDPOINT, URL_BOOK_TYPES_ENDPOINT, URL_BOOK_ENDPOINT
+import json
+import argparse
+import time
+import random
+from curl_cffi import requests
+from tqdm import tqdm
 from user import User
+from config import URL_BOOK_ENDPOINT
 
-
-#TODO: I should do a function that his only purpose is to request and return data
-def book_request(user, offset=0, limit=10, verbose=False):
-    data = []
-    url = BASE_URL + PRODUCTS_ENDPOINT.format(offset=offset, limit=limit)
-    if verbose:
-        print(url)
-    r = requests.get(url, headers=user.get_header())
-    data += r.json().get('data', [])
-
-    return url, r, data
-
-def get_books(user, offset=0, limit=10, is_verbose=False, is_quiet=False):
-    '''
-        Request all your books, return json with info of all your books
-        Params
-        ...
-        header : str
-        offset : int
-        limit : int
-            how many book wanna get by request
-    '''
-    # TODO: given x time jwt expired and should refresh the header, user.refresh_header()
-    
-    url, r, data = book_request(user, offset, limit)
-    
-    print(f'You have {str(r.json()["count"])} books')
-    print("Getting list of books...")
-    
-    if not is_quiet:
-        pages_list = trange(r.json()['count'] // limit, unit='Pages')
-    else:
-        pages_list = range(r.json()['count'] // limit)
-    for i in pages_list:
-        offset += limit
-        data += book_request(user, offset, limit, is_verbose)[2]
-    return data
-
-
-def get_url_book(user, book_id, format='pdf'):
-    '''
-        Return url of the book to download
-    '''
-    
-    url = BASE_URL + URL_BOOK_ENDPOINT.format(book_id=book_id, format=format)
-    r = requests.get(url, headers=user.get_header())
-
-    if r.status_code == 200: # success
-        return r.json().get('data', '')
-
-    elif r.status_code == 401: # jwt expired 
-        user.refresh_header() # refresh token 
-        get_url_book(user, book_id, format)  # call recursive 
-    
-    print('ERROR (please copy and paste in the issue)')
-    print(r.json())
-    print(r.status_code)
-    return ''
-
-
-def get_book_file_types(user, book_id):
-    '''
-        Return a list with file types of a book
-    '''
-
-    url = BASE_URL + URL_BOOK_TYPES_ENDPOINT.format(book_id=book_id)
-    r = requests.get(url, headers=user.get_header())
-
-    if  (r.status_code == 200): # success
-        return r.json()['data'][0].get('fileTypes', [])
-    
-    elif (r.status_code == 401): # jwt expired 
-        user.refresh_header() # refresh token 
-        get_book_file_types(user, book_id, format)  # call recursive 
-    
-    print('ERROR (please copy and paste in the issue)')
-    print(r.json())
-    print(r.status_code)
-    return []
-
-
-# TODO: i'd like that this functions be async and download faster
-def download_book(filename, url):
-    '''
-        Download your book
-    '''
-    print('Starting to download ' + filename)
-
-    with open(filename, 'wb') as f:
-        r = requests.get(url, stream=True)
-        total = r.headers.get('content-length')
-        if total is None:
-            f.write(response.content)
-        else:
-            total = int(total)
-            # TODO: read more about tqdm
-            for chunk in tqdm(r.iter_content(chunk_size=1024), total=math.ceil(total//1024), unit='KB', unit_scale=True):
-                if chunk:  # filter out keep-alive new chunks
-                    f.write(chunk)
-                    f.flush()
-            print('Finished ' + filename)
-
-
-def make_zip(filename):
-    if filename[-4:] == 'code':
-        os.replace(filename, filename[:-4] + 'zip')
-
-
-def move_current_files(root, book):
-    sub_dir = f'{root}/{book}'
-    does_dir_exist(sub_dir)
-    for f in glob.iglob(sub_dir + '.*'):
-        try:
-            os.rename(f, f'{sub_dir}/{book}' + f[f.index('.'):])
-        except OSError:
-            os.rename(f, f'{sub_dir}/{book}' + '_1' + f[f.index('.'):])
-        except ValueError as e:
-            print(e)
-            print('Skipping')
-
-
-def does_dir_exist(directory):
-    if not os.path.exists(directory):
-        try:
-            os.makedirs(directory)
-        except Exception as e:
-            print(e)
-            sys.exit(2)
-
+def load_cached_books(file_path):
+    try:
+        with open(file_path, 'r') as f:
+            content = json.load(f)
+        return content.get('data', [])
+    except Exception as e:
+        print(f"Error reading {file_path}: {e}")
+        return []
 
 def main(argv):
-    # thanks to https://github.com/ozzieperez/packtpub-library-downloader/blob/master/downloader.py
-    email = None
-    password = None
-    root_directory = 'media' 
-    book_file_types = ['pdf', 'mobi', 'epub', 'code']
-    separate = None
-    verbose = None
-    quiet = None
-    errorMessage = 'Usage: main.py -e <email> -p <password> [-d <directory> -b <book file types> -s -v -q]'
+    parser = argparse.ArgumentParser(description='PacktPub Library Downloader')
+    parser.add_argument('-d', '--directory', help='Download directory', default='packt_downloads')
+    parser.add_argument('-b', '--format', help='File format (pdf, epub, mobi)', default='pdf')
+    args = parser.parse_args(argv)
 
-    # get the command line arguments/options
-    try:
-        opts, args = getopt.getopt(
-            argv, 'e:p:d:b:svq', ['email=', 'pass=', 'directory=', 'books=', 'separate', 'verbose', 'quiet'])
-    except getopt.GetoptError:
-        print(errorMessage)
-        sys.exit(2)
+    books = load_cached_books('books_cache.json')
+    if not books:
+        print("Cache empty. Please run fetch_books.py first.")
+        return
 
-    # hold the values of the command line options
-    for opt, arg in opts:
-        if opt in ('-e', '--email'):
-            email = arg
-        elif opt in ('-p', '--pass'):
-            password = arg
-        elif opt in ('-d', '--directory'):
-            root_directory = os.path.expanduser(
-                arg) if '~' in arg else os.path.abspath(arg)
-        elif opt in ('-b', '--books'):
-            book_file_types = arg.split(',')
-        elif opt in ('-s', '--separate'):
-            separate = True
-        elif opt in ('-v', '--verbose'):
-            verbose = True
-        elif opt in ('-q', '--quiet'):
-            quiet = True
+    user = User("any", "any")
+    # ENHANCED HEADERS: Adding missing browser integrity fields
+    headers = user.get_header()
+    headers.update({
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "Accept-Encoding": "gzip, deflate, br, zstd",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+        "Priority": "u=0, i"
+    })
 
-    if verbose and quiet:
-        print("Verbose and quiet cannot be used together.")
-        sys.exit(2)
+    download_path = os.path.expanduser(args.directory)
+    if not os.path.exists(download_path):
+        os.makedirs(download_path)
 
-    # do we have the minimum required info?
-    if not email or not password:
-        print(errorMessage)
-        sys.exit(2)
+    print(f"Checking {len(books)} potential items for download...")
 
-    # check if not exists dir and create
-    does_dir_exist(root_directory)
+    for item in tqdm(books, desc="Processing"):
+        details = item.get('simplifiedProduct', {})
+        book_id = item.get('productId')
+        title = details.get('title', 'Unknown').strip()
+        pub_date = details.get('publicationDate', '') 
+        
+        if "[Video]" in title or not book_id:
+            continue
 
-    # create user with his properly header
-    user = User(email, password)
+        year = pub_date.split('-')[0] if pub_date else ""
+        clean_title = title.replace(' ', '_').replace('/', '-').replace(':', '')
+        standard_name = f"{clean_title}.{args.format}"
+        year_name = f"{clean_title}_({year}).{args.format}" if year else None
 
-    # get all your books
-    books = get_books(user, is_verbose=verbose, is_quiet=quiet)
-    print('Downloading books...')
-    if not quiet:
-        books_iter = tqdm(books, unit='Book')
-    else:
-        books_iter = books
-    for book in books_iter:
-        # get the different file type of current book
-        file_types = get_book_file_types(user, book['productId'])
-        for file_type in file_types:
-            if file_type in book_file_types:  # check if the file type entered is available by the current book
-                book_name = book['productName'].replace(' ', '_').replace('.', '_').replace(':', '_').replace('/','')
-                if separate:
-                    filename = f'{root_directory}/{book_name}/{book_name}.{file_type}'
-                    move_current_files(root_directory, book_name)
-                else:
-                    filename = f'{root_directory}/{book_name}.{file_type}'
-                # get url of the book to download
-                url = get_url_book(user, book['productId'], file_type)
-                if not os.path.exists(filename) and not os.path.exists(filename.replace('.code', '.zip')):
-                    download_book(filename, url)
-                    make_zip(filename)
-                else:
-                    if verbose:
-                        tqdm.write(f'{filename} already exists, skipping.')
+        path_standard = os.path.join(download_path, standard_name)
+        path_year = os.path.join(download_path, year_name) if year_name else None
 
+        if os.path.exists(path_standard) or (path_year and os.path.exists(path_year)):
+            continue
 
-if __name__ == '__main__':
+        final_save_path = path_year if path_year else path_standard
+        url = URL_BOOK_ENDPOINT.format(book_id=book_id)
+
+        # LONGER RANDOM DELAY: 10-25 seconds per book
+        time.sleep(random.uniform(10, 25))
+
+        try:
+            # Switching back to Safari impersonation per user request
+            r = requests.get(url, headers=headers, impersonate="safari17_0", stream=True, timeout=60)
+            
+            if r.status_code == 200:
+                with open(final_save_path, 'wb') as f:
+                    for chunk in r.iter_content(chunk_size=16384):
+                        if chunk: f.write(chunk)
+            elif r.status_code == 500:
+                tqdm.write(f" [!] Error 500 on {title}. Server rejected the request. Taking a 2-minute timeout...")
+                time.sleep(120) 
+            else:
+                tqdm.write(f" [!] Error {r.status_code}: {title}. Check if session cookie expired.")
+        
+        except Exception as e:
+            tqdm.write(f" [!] Failed {title}: {e}")
+
+    print("\n✅ Library sync complete.")
+
+if __name__ == "__main__":
     main(sys.argv[1:])
